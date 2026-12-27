@@ -1,23 +1,20 @@
 """
-Personal Expense Tracker Telegram Bot
-Stack: python-telegram-bot 21.x + asyncpg + PostgreSQL
+Personal Finance Tracker Telegram Bot
+Stack: python-telegram-bot 21.10 + asyncpg + PostgreSQL + openpyxl
 Timezone: Asia/Tashkent
 
-Amount convention (same as the supplied Excel workbook):
-    negative amount = expense
-    positive amount = income
+Transactions are entered through a guided conversation:
+    Profit/Loss amount -> Place/Person -> Explanation
 
-Text entry:
-    -15000 coffee
-    -20000 | Korzinka | bread
-    +1500000 | Mine | salary
-    -30000 | Behruz | lunch | 2026-12-10
-
-The pipe-separated format is:
-    signed_amount | person/place | explanation [| YYYY-MM-DD]
+Negative amount = expense; positive amount = income.
+The transaction is saved with today's date and can be adjusted using Edit date.
 """
 
 import asyncio
+import html
+from io import BytesIO
+from pathlib import Path
+from copy import copy
 import logging
 import os
 import re
@@ -25,6 +22,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import asyncpg
+from openpyxl import load_workbook
 from dotenv import load_dotenv
 from telegram import (
     InlineKeyboardButton,
@@ -67,7 +65,8 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         ["➕ Add transaction", "📊 Reports"],
         ["📅 Daily", "🗓 Weekly", "📆 Monthly"],
-        ["🧾 Recent transactions", "❓ Help"],
+        ["🧾 Recent transactions", "📤 Export Excel"],
+        ["❓ Help"],
     ],
     resize_keyboard=True,
     is_persistent=True,
@@ -254,6 +253,33 @@ async def delete_transaction(user_id: int, transaction_id: int) -> bool:
     return result.endswith("1")
 
 
+async def get_all_transactions(user_id: int):
+    """Return every transaction for the Excel export."""
+    async with db().acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT id, transaction_date, place, explanation, amount
+            FROM transactions
+            WHERE user_id = $1
+            ORDER BY transaction_date ASC, id ASC
+            """,
+            user_id,
+        )
+
+
+async def set_transaction_date(user_id: int, transaction_id: int, tx_date: datetime) -> bool:
+    async with db().acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE transactions
+            SET transaction_date = $3, updated_at = NOW()
+            WHERE user_id = $1 AND id = $2
+            """,
+            user_id, transaction_id, tx_date,
+        )
+    return result.endswith("1")
+
+
 async def summary_for_period(user_id: int, start: datetime | None = None,
                              end: datetime | None = None):
     async with db().acquire() as conn:
@@ -436,17 +462,10 @@ def parse_transaction_text(text: str):
 
 
 def parse_edit_text(text: str, old_row):
-    """
-    Edit syntax:
-      -15000 | Korzinka | bread | 2026-12-10
-    Date is optional; if omitted, preserve the old transaction date.
-    """
+    """Edit amount, place and explanation while preserving the saved date."""
     parts = [p.strip() for p in text.split("|")]
-    if len(parts) not in (3, 4) or not re.fullmatch(r"[+-]\d+", parts[0]):
-        raise ValueError(
-            "Use: `-15000 | Korzinka | bread` "
-            "or add `| YYYY-MM-DD` at the end."
-        )
+    if len(parts) != 3 or not re.fullmatch(r"[+-]\d+", parts[0]):
+        raise ValueError("Use this format: -15000 | Korzinka | groceries")
     amount = int(parts[0])
     if amount == 0:
         raise ValueError("Amount cannot be zero.")
@@ -454,11 +473,9 @@ def parse_edit_text(text: str, old_row):
     explanation = parts[2]
     if not place:
         raise ValueError("Person/place cannot be empty.")
-    tx_date = (
-        parse_date(parts[3]) if len(parts) == 4 and parts[3]
-        else old_row["transaction_date"].astimezone(TZ)
-    )
-    return amount, place, explanation, tx_date
+    if len(place) > 120 or len(explanation) > 500:
+        raise ValueError("Place is limited to 120 characters and explanation to 500.")
+    return amount, place, explanation, old_row["transaction_date"].astimezone(TZ)
 
 
 def fmt_date(value: datetime) -> str:
@@ -471,10 +488,12 @@ def period_caption(start: datetime, end: datetime) -> str:
 
 def transaction_line(row) -> str:
     sign = "🟢" if row["amount"] > 0 else "🔴"
-    desc = f" — {row['explanation']}" if row["explanation"] else ""
+    safe_place = html.escape(str(row["place"]))
+    safe_explanation = html.escape(str(row["explanation"] or ""))
+    desc = f" — {safe_explanation}" if safe_explanation else ""
     return (
         f"{sign} <b>{signed_money(row['amount'])}</b> · "
-        f"{row['place']}{desc}\n"
+        f"{safe_place}{desc}\n"
         f"   <i>{fmt_date(row['transaction_date'])}</i> · ID {row['id']}"
     )
 
@@ -515,19 +534,7 @@ async def deny(update: Update) -> None:
 # ---------------------------------------------------------------------------
 
 async def build_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    places = await get_frequent_places(user_id)
-    rows = []
-    place_buttons = [r["place"] for r in places]
-    for i in range(0, len(place_buttons), 2):
-        rows.append(place_buttons[i:i + 2])
-    rows.extend([
-        ["➕ Add transaction", "📊 Reports"],
-        ["📅 Daily", "🗓 Weekly", "📆 Monthly"],
-        ["🧾 Recent transactions", "❓ Help"],
-    ])
-    return ReplyKeyboardMarkup(
-        rows, resize_keyboard=True, is_persistent=True
-    )
+    return MAIN_KEYBOARD
 
 
 def tx_actions_keyboard(transaction_id: int) -> InlineKeyboardMarkup:
@@ -539,6 +546,67 @@ def tx_actions_keyboard(transaction_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+def create_transactions_excel(transactions) -> BytesIO:
+    """Create an Excel file containing only the template's Transactions sheet."""
+    template_path = Path(__file__).with_name("Personal_Finance_Tracker_UZS.xlsx")
+    if not template_path.exists():
+        raise FileNotFoundError(
+            "Personal_Finance_Tracker_UZS.xlsx must be next to bot.py"
+        )
+
+    workbook = load_workbook(template_path)
+    for name in list(workbook.sheetnames):
+        if name != "Transactions":
+            del workbook[name]
+
+    sheet = workbook["Transactions"]
+    header_row = 4
+    first_data_row = header_row + 1
+
+    # Clear all pre-existing example/formula values below the header.
+    for row in sheet.iter_rows(min_row=first_data_row, max_row=sheet.max_row, max_col=9):
+        for cell in row:
+            cell.value = None
+
+    # These dropdowns refer to the Setup sheet, which is intentionally omitted.
+    sheet.data_validations.dataValidation = []
+    workbook.defined_names.clear()
+
+    for index, tx in enumerate(transactions):
+        row_number = first_data_row + index
+        if row_number > first_data_row:
+            for col in range(1, 10):
+                source = sheet.cell(first_data_row, col)
+                target = sheet.cell(row_number, col)
+                if source.has_style:
+                    target._style = copy(source._style)
+                if source.number_format:
+                    target.number_format = source.number_format
+
+        amount = int(tx["amount"])
+        local_date = tx["transaction_date"].astimezone(TZ).date()
+        values = [
+            local_date,                    # Date
+            f"TX-{int(tx['id']):05d}",     # Transaction ID
+            "Income" if amount > 0 else "Expense",
+            tx["place"],                   # Person / Place
+            None,                          # Category intentionally blank
+            tx["explanation"],
+            abs(amount),                   # Excel template uses positive amounts
+            None,                          # Related Loan ID
+            None,                          # Notes
+        ]
+        for col, value in enumerate(values, start=1):
+            sheet.cell(row_number, col).value = value
+
+    last_row = max(header_row, first_data_row + len(transactions) - 1)
+    sheet.auto_filter.ref = f"A{header_row}:I{last_row}"
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return output
+
+
 # ---------------------------------------------------------------------------
 # Commands and message handlers
 # ---------------------------------------------------------------------------
@@ -547,16 +615,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return await deny(update)
     await register_user(update.effective_user)
-    keyboard = await build_main_keyboard(update.effective_user.id)
     await update.effective_message.reply_text(
-        "Welcome to your Personal Expense Tracker.\n\n"
-        "Quick entry examples:\n"
-        "<code>-15000 coffee</code> — expense\n"
-        "<code>+1500000 | Mine | salary</code> — income\n"
-        "<code>-20000 | Korzinka | bread</code> — expense with explanation\n\n"
-        "Remember: negative = expense, positive = income.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=keyboard,
+        "Welcome to your Finance Tracker.\n\n"
+        "To add a transaction, send these details one by one:\n"
+        "1. Profit/Loss amount (+ income, - expense)\n"
+        "2. Place / Person\n"
+        "3. Explanation\n\n"
+        "The current date is assigned automatically. You can change it after saving.",
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
@@ -564,14 +630,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        "<b>How to use the bot</b>\n\n"
-        "<b>Quick entry</b>\n"
-        "<code>-15000 coffee</code>\n"
-        "<code>-20000 | Korzinka | bread</code>\n"
-        "<code>+1500000 | Mine | salary</code>\n"
-        "<code>-30000 | Behruz | lunch | 2026-12-10</code>\n\n"
-        "The optional fourth field sets the transaction date. "
-        "Without it, the current date/time is used.\n\n"
+        "<b>Finance Tracker help</b>\n\n"
+        "<b>Add a transaction</b>: /add, then answer the three questions.\n"
+        "Positive amount = Income. Negative amount = Expense.\n"
+        "After saving, press <b>Edit date</b> if the transaction was not today. "
+        "Otherwise today's date remains.\n\n"
         "<b>Commands</b>\n"
         "/add — guided transaction entry\n"
         "/report — overall summary\n"
@@ -582,23 +645,24 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/top — top spending places\n"
         "/biggest — biggest expenses\n"
         "/transactions — recent transactions (edit/delete)\n"
-        "/cancel — cancel the current action\n\n"
-        "<b>Excel logic:</b> negative amounts are expenses; positive amounts are income.",
+        "/export — download Transactions sheet as Excel\n"
+        "/cancel — cancel the current action",
         parse_mode=ParseMode.HTML,
-        reply_markup=await build_main_keyboard(update.effective_user.id),
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return await deny(update)
-    context.user_data["flow"] = "add_line"
+    context.user_data.clear()
+    context.user_data["flow"] = "add_amount"
     await update.effective_message.reply_text(
-        "Send one transaction in this format:\n\n"
-        "<code>-15000 | Korzinka | bread</code>\n\n"
-        "Optional date:\n"
-        "<code>-15000 | Korzinka | bread | 2026-12-10</code>\n\n"
-        "Use + for income and - for expenses. /cancel to stop.",
+        "<b>Step 1 of 3 — Profit / Loss</b>\n\n"
+        "Send the amount with its sign:\n"
+        "<code>-45000</code> for an expense\n"
+        "<code>+1500000</code> for income\n\n"
+        "Send /cancel to stop.",
         parse_mode=ParseMode.HTML,
         reply_markup=ReplyKeyboardRemove(),
     )
@@ -754,13 +818,29 @@ async def custom_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return await deny(update)
-    context.user_data.pop("flow", None)
-    context.user_data.pop("editing_id", None)
-    context.user_data.pop("selected_place", None)
+    context.user_data.clear()
     await update.effective_message.reply_text(
-        "Action cancelled.",
-        reply_markup=await build_main_keyboard(update.effective_user.id),
+        "Action cancelled.", reply_markup=MAIN_KEYBOARD
     )
+
+
+async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return await deny(update)
+
+    transactions = await get_all_transactions(update.effective_user.id)
+    try:
+        excel_file = create_transactions_excel(transactions)
+        await update.effective_message.reply_document(
+            document=excel_file,
+            filename="Finance_Transactions.xlsx",
+            caption=f"Transactions export\nTotal records: {len(transactions)}",
+        )
+    except Exception:
+        logger.exception("Excel export failed")
+        await update.effective_message.reply_text(
+            "Could not create the Excel file. Check the bot logs."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -775,23 +855,36 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data or ""
 
+    if data.startswith("date:edit:"):
+        tx_id = int(data.rsplit(":", 1)[1])
+        row = await get_transaction(update.effective_user.id, tx_id)
+        if not row:
+            return await query.message.reply_text("Transaction not found.")
+        context.user_data.clear()
+        context.user_data["flow"] = "edit_date"
+        context.user_data["editing_date_id"] = tx_id
+        await query.message.reply_text(
+            f"Send the correct date for transaction {tx_id} in YYYY-MM-DD format.\n"
+            "Example: <code>2026-12-20</code>\n"
+            "The time will be set to 00:00. Send /cancel to keep the current date.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if data.startswith("tx:"):
         _, action, raw_id = data.split(":")
         tx_id = int(raw_id)
         row = await get_transaction(update.effective_user.id, tx_id)
         if not row:
             return await query.edit_message_text("Transaction not found.")
-
         if action == "edit":
+            context.user_data.clear()
             context.user_data["flow"] = "edit_line"
             context.user_data["editing_id"] = tx_id
             await query.message.reply_text(
-                f"Editing transaction ID {tx_id}.\n"
-                f"Current: {signed_money(row['amount'])} | {row['place']} | {row['explanation']}\n\n"
-                "Send the replacement:\n"
-                "<code>-15000 | Korzinka | bread | 2026-12-10</code>\n"
-                "If you omit the date, the old date is preserved.\n"
-                "/cancel to stop.",
+                f"Editing transaction {tx_id}. Send all three fields in this format:\n"
+                "<code>-15000 | Korzinka | groceries</code>\n"
+                "The existing date will be preserved. To change the date, use the Edit date button on the saved transaction.",
                 parse_mode=ParseMode.HTML,
             )
         elif action == "delete":
@@ -807,19 +900,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         elif action == "keep":
             await query.edit_message_text("Deletion cancelled.")
-        return
-
-    if data.startswith("place:"):
-        place = data.partition(":")[2]
-        context.user_data["flow"] = "quick_amount"
-        context.user_data["selected_place"] = place
-        await query.message.reply_text(
-            f"Selected place: <b>{place}</b>\n"
-            "Now send a signed amount and optional explanation:\n"
-            "<code>-15000</code> or <code>-15000 | coffee</code>\n"
-            "Use + for income, - for expenses. /cancel to stop.",
-            parse_mode=ParseMode.HTML,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -830,24 +910,99 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return await deny(update)
 
-    text = (update.effective_message.text or "").strip()
+    message = update.effective_message
+    text = (message.text or "").strip()
     user_id = update.effective_user.id
     flow = context.user_data.get("flow")
 
-    if text in ("❓ Help",):
+    # Main keyboard shortcuts
+    if text == "❓ Help":
         return await help_command(update, context)
-    if text in ("📊 Reports",):
+    if text == "📊 Reports":
         return await report_command(update, context)
-    if text in ("📅 Daily",):
+    if text == "📅 Daily":
         return await daily_command(update, context)
-    if text in ("🗓 Weekly",):
+    if text == "🗓 Weekly":
         return await weekly_command(update, context)
-    if text in ("📆 Monthly",):
+    if text == "📆 Monthly":
         return await monthly_command(update, context)
-    if text in ("🧾 Recent transactions",):
+    if text == "🧾 Recent transactions":
         return await transactions_command(update, context)
-    if text in ("➕ Add transaction",):
+    if text == "➕ Add transaction":
         return await add_command(update, context)
+    if text == "📤 Export Excel":
+        return await export_command(update, context)
+
+    # Guided transaction: amount -> place/person -> explanation -> save.
+    if flow == "add_amount":
+        if not re.fullmatch(r"[+-]\d+", text):
+            return await message.reply_text(
+                "Enter a signed whole-number amount, e.g. -45000 or +1500000."
+            )
+        amount = int(text)
+        if amount == 0:
+            return await message.reply_text("Amount cannot be zero. Try again.")
+        context.user_data["new_amount"] = amount
+        context.user_data["flow"] = "add_place"
+        return await message.reply_text(
+            "<b>Step 2 of 3 — Place / Person</b>\n\nWhere did you spend or receive this money?",
+            parse_mode=ParseMode.HTML,
+        )
+
+    if flow == "add_place":
+        if not text or len(text) > 120:
+            return await message.reply_text("Place / Person must be between 1 and 120 characters.")
+        context.user_data["new_place"] = text
+        context.user_data["flow"] = "add_explanation"
+        return await message.reply_text(
+            "<b>Step 3 of 3 — Explanation</b>\n\nWhat was this transaction for?",
+            parse_mode=ParseMode.HTML,
+        )
+
+    if flow == "add_explanation":
+        if len(text) > 500:
+            return await message.reply_text("Explanation must be 500 characters or fewer.")
+        amount = context.user_data.get("new_amount")
+        place = context.user_data.get("new_place")
+        if amount is None or not place:
+            context.user_data.clear()
+            return await message.reply_text("The entry session expired. Start again with /add.")
+        saved_at = local_now()
+        tx_id = await add_transaction(user_id, amount, place, text, saved_at)
+        context.user_data.clear()
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✏️ Edit date", callback_data=f"date:edit:{tx_id}")
+        ]])
+        kind = "Income" if amount > 0 else "Expense"
+        return await message.reply_text(
+            "✅ <b>Transaction saved</b>\n\n"
+            f"Type: {kind}\n"
+            f"Amount: <b>{signed_money(amount)}</b>\n"
+            f"Place / Person: {html.escape(place)}\n"
+            f"Explanation: {html.escape(text) if text else '—'}\n"
+            f"Date: <b>{saved_at.strftime('%d.%m.%Y')}</b> (today)\n\n"
+            "If this transaction happened on another date, press Edit date. "
+            "Otherwise, do nothing and today's date will remain.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+
+    if flow == "edit_date":
+        tx_id = context.user_data.get("editing_date_id")
+        try:
+            tx_date = parse_date(text)
+        except ValueError:
+            return await message.reply_text("Invalid date. Use YYYY-MM-DD, for example 2026-12-20.")
+        if not tx_id:
+            context.user_data.clear()
+            return await message.reply_text("Date edit session expired. Use /transactions to find the entry.")
+        updated = await set_transaction_date(user_id, tx_id, tx_date)
+        context.user_data.clear()
+        return await message.reply_text(
+            f"✅ Date updated to <b>{tx_date.strftime('%d.%m.%Y')}</b>." if updated else "Transaction not found.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
 
     if flow == "custom_range":
         try:
@@ -861,10 +1016,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             start = datetime.combine(start_day, time.min, TZ)
             end = datetime.combine(end_day + timedelta(days=1), time.min, TZ)
         except ValueError:
-            return await update.effective_message.reply_text(
-                "Invalid dates. Use `YYYY-MM-DD YYYY-MM-DD`, for example:\n"
-                "`2026-12-01 2026-12-16`.",
-                parse_mode=ParseMode.MARKDOWN,
+            return await message.reply_text(
+                "Invalid dates. Use YYYY-MM-DD YYYY-MM-DD, e.g. 2026-12-01 2026-12-16."
             )
         row = await summary_for_period(user_id, start, end)
         txs = await period_transactions(user_id, start, end, 20)
@@ -874,111 +1027,32 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.extend(transaction_line(tx) for tx in txs)
         else:
             lines.append("\nNo transactions in this period.")
-        context.user_data.pop("flow", None)
-        await update.effective_message.reply_text(
+        context.user_data.clear()
+        return await message.reply_text(
             "\n\n".join(lines), parse_mode=ParseMode.HTML,
-            reply_markup=await build_main_keyboard(user_id),
+            reply_markup=MAIN_KEYBOARD,
         )
-        return
-
-    if flow == "add_line":
-        try:
-            amount, place, explanation, tx_date = parse_transaction_text(text)
-            tx_id = await add_transaction(user_id, amount, place, explanation, tx_date)
-        except (ValueError, OverflowError) as exc:
-            return await update.effective_message.reply_text(f"⚠️ {exc}")
-        context.user_data.pop("flow", None)
-        await update.effective_message.reply_text(
-            f"✅ Transaction saved. ID: <b>{tx_id}</b>\n"
-            f"Place: {place}\n"
-            f"Explanation: {explanation or '—'}\n"
-            f"Amount: <b>{signed_money(amount)}</b>\n"
-            f"Date: {fmt_date(tx_date or local_now())}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=await build_main_keyboard(user_id),
-        )
-        return
 
     if flow == "edit_line":
         tx_id = context.user_data.get("editing_id")
         old_row = await get_transaction(user_id, tx_id) if tx_id else None
         if not old_row:
-            context.user_data.pop("flow", None)
-            context.user_data.pop("editing_id", None)
-            return await update.effective_message.reply_text("Transaction not found.")
+            context.user_data.clear()
+            return await message.reply_text("Transaction not found.")
         try:
-            amount, place, explanation, tx_date = parse_edit_text(text, old_row)
-            await update_transaction(user_id, tx_id, amount, place, explanation, tx_date)
+            amount, place, explanation, _ = parse_edit_text(text, old_row)
+            await update_transaction(
+                user_id, tx_id, amount, place, explanation,
+                old_row["transaction_date"],
+            )
         except ValueError as exc:
-            return await update.effective_message.reply_text(f"⚠️ {exc}")
-        context.user_data.pop("flow", None)
-        context.user_data.pop("editing_id", None)
-        await update.effective_message.reply_text(
-            f"✅ Transaction {tx_id} updated.",
-            reply_markup=await build_main_keyboard(user_id),
-        )
-        return
+            return await message.reply_text(str(exc))
+        context.user_data.clear()
+        return await message.reply_text("✅ Transaction updated.", reply_markup=MAIN_KEYBOARD)
 
-    if flow == "quick_amount":
-        place = context.user_data.get("selected_place")
-        try:
-            parts = [p.strip() for p in text.split("|")]
-            if len(parts) not in (1, 2) or not re.fullmatch(r"[+-]\d+", parts[0]):
-                raise ValueError("Send a signed amount, e.g. `-15000` or `-15000 | coffee`.")
-            amount = int(parts[0])
-            if amount == 0:
-                raise ValueError("Amount cannot be zero.")
-            explanation = parts[1] if len(parts) == 2 else ""
-            if not place:
-                raise ValueError("Place selection expired. Please select it again.")
-            tx_id = await add_transaction(user_id, amount, place, explanation)
-        except ValueError as exc:
-            return await update.effective_message.reply_text(str(exc))
-        context.user_data.pop("flow", None)
-        context.user_data.pop("selected_place", None)
-        await update.effective_message.reply_text(
-            f"✅ Saved ID {tx_id}: <b>{signed_money(amount)}</b> · {place}"
-            + (f" — {explanation}" if explanation else ""),
-            parse_mode=ParseMode.HTML,
-            reply_markup=await build_main_keyboard(user_id),
-        )
-        return
-
-    # Selecting a frequent-place reply-keyboard button starts quick entry.
-    places = await get_frequent_places(user_id)
-    matching_place = next(
-        (row["place"] for row in places if row["place"].casefold() == text.casefold()),
-        None,
-    )
-    if matching_place:
-        context.user_data["flow"] = "quick_amount"
-        context.user_data["selected_place"] = matching_place
-        return await update.effective_message.reply_text(
-            f"Selected place: <b>{matching_place}</b>\n"
-            "Send a signed amount, optionally followed by `| explanation`.\n"
-            "Example: <code>-15000 | bread</code>",
-            parse_mode=ParseMode.HTML,
-        )
-
-    # Direct quick entry from any message, outside a wizard.
-    if re.match(r"^[+-]\d+\s+", text) or "|" in text:
-        try:
-            amount, place, explanation, tx_date = parse_transaction_text(text)
-            tx_id = await add_transaction(user_id, amount, place, explanation, tx_date)
-        except ValueError as exc:
-            return await update.effective_message.reply_text(f"⚠️ {exc}")
-        return await update.effective_message.reply_text(
-            f"✅ Saved ID <b>{tx_id}</b>: {signed_money(amount)} · {place}"
-            + (f" — {explanation}" if explanation else ""),
-            parse_mode=ParseMode.HTML,
-            reply_markup=await build_main_keyboard(user_id),
-        )
-
-    await update.effective_message.reply_text(
-        "I couldn't understand that message.\n"
-        "Try `-15000 coffee` or `/help`.",
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=await build_main_keyboard(user_id),
+    await message.reply_text(
+        "Choose Add transaction or send /add to start. Use /help to see commands.",
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
@@ -1033,6 +1107,7 @@ def main():
     application.add_handler(CommandHandler("top", top_command))
     application.add_handler(CommandHandler("biggest", biggest_command))
     application.add_handler(CommandHandler("transactions", transactions_command))
+    application.add_handler(CommandHandler("export", export_command))
     application.add_handler(CommandHandler("cancel", cancel_command))
 
     application.add_handler(CallbackQueryHandler(callback_handler))
